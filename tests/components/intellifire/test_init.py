@@ -1,5 +1,6 @@
 """Test the IntelliFire config flow."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -169,7 +170,14 @@ async def test_init_with_no_username(hass: HomeAssistant, mock_apis_single_fp) -
 
 @pytest.mark.parametrize(
     "setup_error",
-    [aiohttp.ClientConnectionError, ConnectionError, TimeoutError],
+    [
+        aiohttp.ClientConnectionError,
+        # Raised by the library when neither local nor cloud is reachable,
+        # which is the ordinary "fireplace is powered off" case.
+        aiohttp.ClientError,
+        ConnectionError,
+        TimeoutError,
+    ],
 )
 async def test_connectivity_error_during_setup_retries(
     hass: HomeAssistant,
@@ -190,6 +198,69 @@ async def test_connectivity_error_during_setup_retries(
         await hass.async_block_till_done()
         assert mock_config_entry_current.state is ConfigEntryState.SETUP_RETRY
         assert len(hass.states.async_all()) == 0
+
+
+@pytest.mark.parametrize(
+    "poll_error",
+    [aiohttp.ClientConnectionError, ConnectionError, TimeoutError],
+)
+async def test_poll_error_during_setup_retries(
+    hass: HomeAssistant,
+    mock_config_entry_current: MockConfigEntry,
+    mock_apis_single_fp: tuple[AsyncMock, AsyncMock, MagicMock],
+    poll_error: type[Exception],
+) -> None:
+    """Test a failing initial poll retries instead of blocking setup.
+
+    Background polling is disabled, so the initial poll is the coordinator's
+    first refresh. A failure there must surface as SETUP_RETRY rather than
+    leaving the entry waiting for data that nothing will produce.
+    """
+    _mock_local, _mock_cloud, mock_fp = mock_apis_single_fp
+    mock_fp.perform_poll.side_effect = poll_error
+
+    with patch(
+        "homeassistant.components.intellifire.UnifiedFireplace.build_fireplace_from_common",
+        new_callable=AsyncMock,
+        return_value=mock_fp,
+    ):
+        mock_config_entry_current.add_to_hass(hass)
+        await hass.config_entries.async_setup(mock_config_entry_current.entry_id)
+        await hass.async_block_till_done()
+
+        assert mock_config_entry_current.state is ConfigEntryState.SETUP_RETRY
+        assert len(hass.states.async_all()) == 0
+
+
+async def test_setup_does_not_block_on_unpopulated_data(
+    hass: HomeAssistant,
+    mock_config_entry_current: MockConfigEntry,
+    mock_apis_single_fp: tuple[AsyncMock, AsyncMock, MagicMock],
+) -> None:
+    """Test setup completes when the fireplace data starts out unpopulated.
+
+    The library is constructed with background polling disabled, so nothing
+    fills in fireplace.data before the coordinator's first refresh. Setup must
+    not wait on it: a fireplace whose local endpoint was briefly unavailable
+    during construction would otherwise leave the entry hanging.
+    """
+    _mock_local, _mock_cloud, mock_fp = mock_apis_single_fp
+
+    # The defaults the library uses before anything has polled.
+    mock_fp.data.ipv4_address = "127.0.0.1"
+    mock_fp.data.serial = "unset"
+
+    with patch(
+        "homeassistant.components.intellifire.UnifiedFireplace.build_fireplace_from_common",
+        new_callable=AsyncMock,
+        return_value=mock_fp,
+    ):
+        mock_config_entry_current.add_to_hass(hass)
+        async with asyncio.timeout(10):
+            await hass.config_entries.async_setup(mock_config_entry_current.entry_id)
+            await hass.async_block_till_done()
+
+    assert mock_config_entry_current.state is ConfigEntryState.LOADED
 
 
 async def test_update_options_change_read_mode_only(

@@ -1,7 +1,5 @@
 """The IntelliFire integration."""
 
-import asyncio
-
 import aiohttp
 from intellifire4py import UnifiedFireplace
 from intellifire4py.cloud_interface import IntelliFireCloudInterface
@@ -27,9 +25,7 @@ from .const import (
     CONF_SERIAL,
     CONF_USER_ID,
     CONF_WEB_CLIENT_ID,
-    INIT_WAIT_TIME_SECONDS,
     LOGGER,
-    STARTUP_TIMEOUT,
 )
 from .coordinator import IntellifireConfigEntry, IntellifireDataUpdateCoordinator
 
@@ -146,23 +142,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: IntellifireConfigEntry) 
                 polling_enabled=False,
             )
         )
-        LOGGER.debug("Waiting for Fireplace to Initialize")
-        await asyncio.wait_for(
-            _async_wait_for_initialization(fireplace), timeout=STARTUP_TIMEOUT
-        )
-    except TimeoutError as err:
-        raise ConfigEntryNotReady(
-            "Initialization of fireplace timed out after 10 minutes"
-        ) from err
-    except (aiohttp.ClientConnectionError, ConnectionError) as err:
+    except (aiohttp.ClientError, ConnectionError, TimeoutError) as err:
         raise ConfigEntryNotReady(
             "Error communicating with fireplace during initialization"
         ) from err
 
-    # Construct coordinator
+    # Construct coordinator. The first refresh below performs the initial poll
+    # and populates the fireplace data, raising ConfigEntryNotReady if it fails
+    # so that Home Assistant retries on its own backoff.
     data_update_coordinator = IntellifireDataUpdateCoordinator(hass, entry, fireplace)
 
-    LOGGER.debug("Fireplace to Initialized - Awaiting first refresh")
+    LOGGER.debug("Awaiting first refresh")
     await data_update_coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = data_update_coordinator
@@ -204,17 +194,6 @@ async def async_update_options(
 
     # Refresh data with new mode settings
     await coordinator.async_request_refresh()
-
-
-async def _async_wait_for_initialization(
-    fireplace: UnifiedFireplace, timeout=STARTUP_TIMEOUT
-):
-    """Wait for a fireplace to be initialized."""
-    while (
-        fireplace.data.ipv4_address == "127.0.0.1" and fireplace.data.serial == "unset"
-    ):
-        LOGGER.debug("Waiting for fireplace to initialize [%s]", fireplace.read_mode)
-        await asyncio.sleep(INIT_WAIT_TIME_SECONDS)
 
 
 async def async_unload_entry(
